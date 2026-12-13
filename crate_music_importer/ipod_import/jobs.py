@@ -426,6 +426,7 @@ def enqueue(
 				job["confirmationToken"] = token
 				job["resumeUpdate"] = True
 		existing_jobs = store.list()
+		_recover_queued_locked(store, existing_jobs, store.runner() or {})
 		for existing in existing_jobs:
 			existing_source = existing.get("source") if isinstance(existing.get("source"), dict) else {}
 			if (
@@ -1067,6 +1068,8 @@ def sync_from_manifest(
 	job: dict[str, Any],
 	store: JobStore,
 	manifest: dict[str, Any] | None = None,
+	*,
+	update_applied: bool = False,
 ) -> dict[str, Any]:
 	try:
 		if manifest is None:
@@ -1080,7 +1083,8 @@ def sync_from_manifest(
 	if job.get("action") == "playlist_update_combined":
 		pending = source_value.get("pending_update")
 		if not isinstance(pending, dict):
-			if job.get("status") == "running":
+			# No plan exists both before preparation and after a successful apply.
+			if update_applied and job.get("status") == "running":
 				progress = job.get("trackProgress") or {}
 				tracks = [
 					dict(track, state="kept_in_library" if progress.get(track.get("recordingId")) == "kept_in_library" else "complete")
@@ -1428,7 +1432,7 @@ def run_job(
 						code = cli.run(command, on_progress=lambda event: update_structured_progress(job, store, event))
 					else:
 						code = engine(command)
-					sync_from_manifest(job, store)
+					sync_from_manifest(job, store, update_applied=command[0] == "playlist-update-apply" and code == 0)
 					if code:
 						break
 	except Exception as exc:
@@ -1475,40 +1479,47 @@ def run_job(
 	return job
 
 
+def _dead_runner(marker: dict[str, Any]) -> bool:
+	if marker.get("status") not in ("starting", "running"):
+		return False
+	pid = _safe_pid(marker.get("starterPid" if marker["status"] == "starting" else "pid"))
+	return pid > 0 and not _pid_running(pid)
+
+
+def _recover_queued_locked(store: JobStore, rows: list[dict[str, Any]], marker: dict[str, Any]) -> None:
+	"""Called under the lifecycle lock. Never displace a worker that already owns the queue."""
+	if not _dead_runner(marker):
+		return
+	with store.worker_lock() as idle:
+		if not idle:
+			return
+		when = "during startup" if marker["status"] == "starting" else "before starting this import"
+		for row in rows:
+			if row.get("malformedRecord") or row.get("status") != "queued":
+				continue
+			row.update({
+				"status": "failed",
+				"phase": "failed",
+				"pid": None,
+				"finishedAt": _now(),
+				"errorSummary": f"The queue runner stopped {when}. Retry this import.",
+				"retryable": True,
+				"notification": {"pending": True, "notifiedAt": None},
+			})
+			store.save(row)
+		store.release_runner(_safe_pid(marker.get("pid")))
+
+
 def recover_interrupted(store: JobStore, jobs: list[dict[str, Any]] | None = None) -> None:
 	job_rows = store.list() if jobs is None else jobs
-	# A newly written startup marker carries the PID that owns its bounded
-	# startup lease. If that process died before publishing a runner PID, make
-	# its queued work retryable on a read/poll; do not launch imports here.
-	marker = store.runner()
-	starter_pid = _safe_pid((marker or {}).get("starterPid"))
-	if marker and marker.get("status") == "starting" and starter_pid > 0 and not _pid_running(starter_pid):
+	# A detached worker can die after PID publication but before claiming a job.
+	# On that rare path reload inside the lock, including jobs queued since the poll.
+	marker = store.runner() or {}
+	if _dead_runner(marker):
 		with store.transaction_lock():
-			latest_marker = store.runner() or {}
-			if latest_marker.get("status") == "starting" and latest_marker.get("startupToken") == marker.get("startupToken") and _safe_pid(latest_marker.get("starterPid")) == starter_pid and not _pid_running(starter_pid):
-				for row in job_rows:
-					if row.get("malformedRecord") or row.get("status") != "queued":
-						continue
-					job_id = str(row.get("jobId") or "")
-					try:
-						current = store.load(job_id)
-					except (OSError, ValueError, json.JSONDecodeError):
-						continue
-					if current.get("status") != "queued":
-						continue
-					current["status"] = "failed"
-					current["phase"] = "failed"
-					current["pid"] = None
-					current["finishedAt"] = _now()
-					current["errorSummary"] = "The queue runner stopped during startup. Retry this import."
-					current["retryable"] = True
-					current["notification"] = {"pending": True, "notifiedAt": None}
-					row.clear()
-					row.update(store.save(current))
-				try:
-					store.runner_path.unlink()
-				except FileNotFoundError:
-					pass
+			if store.runner() == marker:
+				job_rows[:] = store.list()
+				_recover_queued_locked(store, job_rows, marker)
 	for job in job_rows:
 		if job.get("malformedRecord"):
 			continue

@@ -337,7 +337,10 @@ def build_playlist_update_preview(
 	}
 	reported = current.get("total_count")
 	tracks = [dict(track) for track in current.get("tracks") or []]
-	if not current.get("complete", True) or reported is None or int(reported) != len(tracks):
+	if not isinstance(current.get("tracks"), list) or reported is None:
+		warning = str(current.get("warning") or "Spotify did not provide a track list and total. Update blocked.")
+		return _blocked_preview(manifest, playlist_id, source, "incomplete_data", warning)
+	if not current.get("complete", True) or int(reported) != len(tracks):
 		warning = str(current.get("warning") or f"Spotify reported {reported} tracks but only {len(tracks)} were fetched. Update blocked.")
 		return _blocked_preview(manifest, playlist_id, source, "incomplete_data", warning)
 	known_pid = str(saved.get("music_playlist_persistent_id") or "")

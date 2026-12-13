@@ -200,6 +200,30 @@ class SpotifyFixtureTests(unittest.TestCase):
 		self.assertEqual([track["title"] for track in playlist.tracks], ["First", "Second"])
 		self.assertEqual(get.call_count, 6)
 
+	def test_missing_or_unreadable_playlist_rows_cannot_confirm_an_empty_playlist(self):
+		playlist_id = "37i9dQZF1DXTESTFIXTURE1"
+		for fields, complete in [
+			({}, False), ({"trackCount": 0}, False), ({"trackList": []}, False),
+			({"trackList": [{}], "trackCount": 0}, False),
+			({"trackList": [], "trackCount": 0, "totalCount": 2}, False),
+			({"trackList": [], "trackCount": 0}, True),
+		]:
+			entity = {"id": playlist_id, **fields}
+			data = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
+			embed = f'<script id="__NEXT_DATA__">{json.dumps(data)}</script>'
+			with self.subTest(fields=fields), patch("crate_music_importer.ipod_import.spotify._get", return_value=embed):
+				result = fetch_playlist(f"https://open.spotify.com/playlist/{playlist_id}")
+				self.assertEqual(result.complete, complete)
+				if not complete:
+					self.assertTrue(result.warning)
+
+	def test_initial_page_without_items_cannot_confirm_empty_even_with_zero_count(self):
+		key = "37i9dQZF1DXTESTFIXTURE1"
+		state = {"entities": {"items": {f"spotify:playlist:{key}": {"content": {"totalCount": 0}}}}}
+		initial = f'<script id="initialState">{base64.b64encode(json.dumps(state).encode()).decode()}</script>'
+		with patch("crate_music_importer.ipod_import.spotify._get", return_value=initial):
+			self.assertFalse(fetch_playlist(f"https://open.spotify.com/playlist/{key}").complete)
+
 	def test_exactly_one_hundred_reported_playlist_tracks_are_complete(self):
 		tracks = [{"sp_id": f"track{i:03d}", "title": f"Track {i}", "artists": "Artist"} for i in range(100)]
 		result = _finalize_source(

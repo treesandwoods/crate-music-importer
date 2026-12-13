@@ -51,6 +51,60 @@ class DurableJobTests(unittest.TestCase):
 			self.assertEqual(pid, 111)
 			self.assertEqual(store.runner()["pid"], 222)
 
+	def test_dead_published_runner_before_pickup_makes_queue_retryable(self):
+		with tempfile.TemporaryDirectory() as directory:
+			root = Path(directory)
+			store = JobStore(root)
+			job = enqueue("album_combined", ALBUM_URL, root=root, popen=lambda *a, **kw: SimpleNamespace(pid=987654))
+			with patch("crate_music_importer.ipod_import.jobs._pid_running", return_value=False):
+				row = jobs_snapshot(root=root, manifest={})["jobs"][0]
+			self.assertEqual(row["status"], "failed")
+			self.assertTrue(row["retryable"])
+			self.assertFalse(store.runner_path.exists())
+			retried = retry_job(job["jobId"], root=root, popen=lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+			self.assertEqual(retried["status"], "queued")
+
+	def test_dead_queue_does_not_block_requeue_before_first_poll(self):
+		with tempfile.TemporaryDirectory() as directory:
+			root = Path(directory)
+			job = enqueue("album_combined", ALBUM_URL, root=root, popen=lambda *a, **kw: SimpleNamespace(pid=987654))
+			with patch("crate_music_importer.ipod_import.jobs._pid_running", return_value=False):
+				new = enqueue("album_combined", ALBUM_URL, root=root, popen=lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+			self.assertEqual(new["status"], "queued")
+			self.assertEqual(JobStore(root).load(job["jobId"])["status"], "superseded")
+
+	def test_recovery_respects_replaced_runner_and_busy_worker(self):
+		with tempfile.TemporaryDirectory() as directory:
+			store = JobStore(Path(directory))
+			job = enqueue("album_combined", ALBUM_URL, root=store.root, popen=lambda *a, **kw: SimpleNamespace(pid=987654))
+			with patch("crate_music_importer.ipod_import.jobs._pid_running", return_value=False):
+				with store.worker_lock() as acquired:
+					self.assertTrue(acquired)
+					recover_interrupted(store)
+				with patch.object(store, "runner", side_effect=[store.runner(), {"status": "running", "pid": 123}]):
+					recover_interrupted(store)
+			self.assertEqual(store.load(job["jobId"])["status"], "queued")
+			self.assertTrue(store.runner_path.exists())
+
+	def test_failed_update_before_plan_never_completes_seed_tracks(self):
+		with tempfile.TemporaryDirectory() as directory:
+			root = Path(directory)
+			store = JobStore(root)
+			paths = ManagedPaths(root)
+			manifest = new_manifest(paths)
+			manifest["playlists"][PLAYLIST_URL.split("/")[-1]] = {"name": "Saved", "items": []}
+			save_manifest(paths, manifest)
+			job = enqueue("playlist_update_combined", PLAYLIST_URL, root=root, seed={"tracks": [{"title": "Addition"}]}, popen=lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+			observed = []
+			def fail_prepare(command):
+				observed.append(store.load(job["jobId"])["tracks"][0]["state"])
+				raise ValueError("Spotify unavailable")
+			result = run_job(job, store, engine=fail_prepare, notifier=lambda _: None)
+			self.assertEqual(observed, ["not_started"])
+			self.assertEqual(result["status"], "failed")
+			self.assertEqual(result["tracks"][0]["state"], "not_started")
+			self.assertEqual(result["counts"]["complete"], 0)
+
 	def test_dead_startup_owner_is_recovered_on_poll_without_launching_work(self):
 		with tempfile.TemporaryDirectory() as directory:
 			root = Path(directory)
