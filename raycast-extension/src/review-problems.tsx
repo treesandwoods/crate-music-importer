@@ -629,6 +629,7 @@ export default function Command() {
   const [jobs, setJobs] = useState<JobsSnapshot>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const previousJobs = useRef<JobsSnapshot | undefined>(undefined);
   const refreshInFlight = useRef(false);
   const refreshController = useRef<AbortController | undefined>(undefined);
 
@@ -639,12 +640,20 @@ export default function Command() {
     const controller = new AbortController();
     refreshController.current = controller;
     try {
-      const activity = await loadActivity(controller.signal);
+      const activity = await loadActivity(controller.signal, previousJobs.current);
       if (controller.signal.aborted || refreshController.current !== controller) return;
       const nextSnapshot = activity.resolver;
       const nextJobs = activity.jobs;
+      previousJobs.current = nextJobs;
       setSnapshot((current) => (sameSnapshot(current, nextSnapshot) ? current : nextSnapshot));
-      setJobs((current) => (sameSnapshot(current, nextJobs) ? current : nextJobs));
+      setJobs((current) => {
+        if (!current || current.managedRoot !== nextJobs.managedRoot || current.jobs.length !== nextJobs.jobs.length)
+          return nextJobs;
+        const unchanged = nextJobs.jobs.every(
+          (job, index) => job === current.jobs[index] || sameSnapshot(current.jobs[index], job),
+        );
+        return unchanged ? current : nextJobs;
+      });
       setError(undefined);
     } catch (caught) {
       if (!controller.signal.aborted && refreshController.current === controller)

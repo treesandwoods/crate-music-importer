@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from crate_music_importer.ipod_import.manifest import ManagedPaths, load_manifest, new_manifest, save_manifest, set_album, set_playlist, upsert_recording
 from crate_music_importer.ipod_import.music import MusicAutomationError
+from crate_music_importer.ipod_import.spotify import _finalize_source
 from crate_music_importer.ipod_import.playlist_update import apply_playlist_update, build_playlist_update_preview, refresh_playlist_covers, resume_playlist_update, save_pending_update, saved_playlists
 
 
@@ -246,6 +247,15 @@ class PlaylistUpdateTests(unittest.TestCase):
 		self.assertEqual(preview.reorders, [])
 		self.assertEqual(preview.state, "ready")
 		self.assertEqual([row["kind"] for row in preview.music_changes], ["reorder", "reorder", "remove"])
+
+	def test_unverified_spotify_rows_never_propose_removals(self):
+		_paths, manifest, music = self.fixture()
+		for rows in ([], [track("a")]):
+			current = _finalize_source([{"name": "Saved", "tracks": rows}], [], "playlist", "saved", URL)
+			preview = self.preview(manifest, music, [], **current.to_dict())
+			self.assertEqual(preview.state, "incomplete_data")
+			self.assertEqual(preview.removals, [])
+		self.assertEqual(self.preview(manifest, music, [], tracks=None).state, "incomplete_data")
 
 	def test_incomplete_fetch_blocks_even_when_spotify_reports_more(self):
 		_paths, manifest, music = self.fixture(("a", "b"))

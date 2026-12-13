@@ -189,16 +189,23 @@ def _finalize_source(
 			if track.get(key) in (None, "", 0) and richer.get(key) not in (None, "", 0):
 				track[key] = richer[key]
 		track["position"] = position
-	known_totals = [int(item.get("total_count") or 0) for item in pages]
+	known_totals = [int(item["total_count"]) for item in pages if item.get("total_count") is not None]
 	reported_total = max(known_totals, default=0)
 	total = max(len(tracks), reported_total)
+	# Saved-playlist sync requires an independent count. Never substitute the
+	# number of rows we managed to parse for a missing or conflicting total.
+	playlist_total = reported_total if known_totals else None
 	# Spotify's public embed exposes at most 100 rows. Reaching that boundary is
 	# not evidence of completeness unless an independent page total confirms it.
 	embed_cap_without_total = len(tracks) == 100 and reported_total < 100
-	complete = len(tracks) >= total and not embed_cap_without_total
+	# Missing arrays and filtered-out rows must never authorize clearing a playlist.
+	unverified_empty = source_type == "playlist" and not tracks and not any(page.get("confirmed_empty") for page in pages)
+	complete = len(tracks) >= total and not embed_cap_without_total and not unverified_empty
 	warning = None
 	if not complete:
-		if embed_cap_without_total:
+		if unverified_empty and not reported_total:
+			warning = "Spotify did not confirm an empty playlist. Retry when the full track list is available."
+		elif embed_cap_without_total:
 			warning = (
 				"Spotify exposed exactly 100 tracks without an independent total. The importer will not download a possibly incomplete "
 				f"{source_type}. Retry after Spotify exposes the full ordered {source_type}."
@@ -228,7 +235,7 @@ def _finalize_source(
 		best["name"],
 		canonical_url,
 		tracks,
-		total,
+		playlist_total if source_type == "playlist" else total,
 		complete,
 		warning,
 		source_type=source_type,
@@ -262,6 +269,7 @@ def _parse_initial_page(text: str, playlist_id: str, canonical_url: str) -> dict
 		"name": _clean(entity.get("name")) or "Spotify Playlist",
 		"cover_url": _best_image(cover.get("sources", [])),
 		"tracks": _tracks_from_initial(rows),
+		"confirmed_empty": content.get("items") == [] and str(content.get("totalCount")) == "0",
 		"total_count": _integer(content.get("totalCount")),
 		"url": canonical_url,
 	}
@@ -320,6 +328,7 @@ def _parse_embed_page(text: str, playlist_id: str, canonical_url: str) -> dict[s
 	if not isinstance(entity, dict) or entity.get("id") != playlist_id:
 		raise SpotifyError("Spotify embed returned the wrong playlist.")
 	rows = entity.get("trackList") if isinstance(entity.get("trackList"), list) else []
+	counts = [entity[key] for key in ("trackCount", "totalCount") if entity.get(key) is not None]
 	cover = entity.get("coverArt") if isinstance(entity.get("coverArt"), dict) else {}
 	return {
 		"name": _clean(entity.get("title") or entity.get("name")) or "Spotify Playlist",
@@ -327,7 +336,8 @@ def _parse_embed_page(text: str, playlist_id: str, canonical_url: str) -> dict[s
 		# A playlist embed exposes only the playlist cover, not each recording's
 		# album cover. Never attach that shared image to track metadata.
 		"tracks": _tracks_from_embed(rows, None),
-		"total_count": _integer(entity.get("trackCount") or entity.get("totalCount")),
+		"confirmed_empty": entity.get("trackList") == [] and bool(counts) and all(str(count) == "0" for count in counts),
+		"total_count": max((n for count in counts if (n := _integer(count)) is not None), default=None),
 		"url": canonical_url,
 	}
 

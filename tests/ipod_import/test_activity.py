@@ -56,3 +56,32 @@ class ActivityTests(unittest.TestCase):
 				self.assertEqual(cli._run(["saved-playlists", "--cached", "--json"]), 0)
 			self.assertEqual(json.loads(output.getvalue())["playlists"][0]["cover_url"], "https://example.test/saved.jpg")
 			self.assertEqual(paths.manifest.read_bytes(), before)
+
+	def test_indexed_history_and_notification_reads_fit_raycast_buffer(self):
+		url = "https://open.spotify.com/playlist/37i9dQZF1DXTESTFIXTURE1"
+		job = _new_job("playlist_combined", url, {"tracks": [{"title": "Artist 🎧" * 4, "artists": "Band"}] * 50})
+		rows = [dict(job, status="complete", jobId=f"job-{i}") for i in range(1000)]
+		rows[0]["notification"] = {"pending": True}
+		rows.append(dict(job, status="running", jobId="live"))
+		snapshot = jobs_snapshot(jobs=rows)
+		self.assertGreater(len(json.dumps(snapshot, ensure_ascii=False, indent=2).encode()), 10 * 1024 * 1024)
+		with patch.object(activity, "activity_snapshot", return_value={"jobs": snapshot}), contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as stopped:
+			raycast.main(["activity-json", "--indexed"])
+		self.assertEqual(stopped.exception.code, 0)
+		self.assertLess(len(output.getvalue().encode()), 1024 * 1024)
+		indexed = json.loads(output.getvalue())["jobs"]
+		self.assertEqual([row["jobId"] for row in indexed["jobs"]], ["live"])
+		self.assertEqual([entry[0] for entry in indexed["history"]], [row["jobId"] for row in rows[:-1]])
+		self.assertEqual(indexed["pendingNotifications"], [])
+		with patch.object(raycast, "jobs_snapshot", return_value=jobs_snapshot(jobs=rows)), contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
+			raycast.main(["jobs-json", "--pending-only"])
+		self.assertEqual(json.loads(output.getvalue())["history"], [["job-0", job["updatedAt"]]])
+
+	def test_details_stop_at_byte_budget_and_preserve_track_data_without_baselines(self):
+		job = {"status": "complete", "tracks": [{"title": "🎧" * 1100000}], "stateBaseline": {"private": True}}
+		with patch.object(raycast, "JobStore") as store, contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as stopped:
+			store.return_value.load.side_effect = lambda key: dict(job, jobId=key)
+			raycast.main(["job-details-json", "first", "second"])
+		self.assertEqual(stopped.exception.code, 0)
+		self.assertLess(len(output.getvalue().encode()), 8 * 1024 * 1024)
+		self.assertEqual(json.loads(output.getvalue()), [{"jobId": "first", "status": "complete", "tracks": job["tracks"]}])

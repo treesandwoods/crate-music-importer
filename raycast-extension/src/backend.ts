@@ -59,8 +59,28 @@ export function loadSnapshot(signal?: AbortSignal): Promise<ResolverSnapshot> {
   return runJson<ResolverSnapshot>(["review", "--json"], undefined, signal);
 }
 
-export function loadActivity(signal?: AbortSignal): Promise<ActivitySnapshot> {
-  return runRaycastJson<ActivitySnapshot>(["activity-json"], undefined, signal);
+type IndexedJobs = JobsSnapshot & { history?: [string, string | null][] };
+
+async function loadDetails(snapshot: IndexedJobs, signal?: AbortSignal, previous?: JobsSnapshot): Promise<ImportJob[]> {
+  const index = snapshot.history ?? [];
+  const prior = previous && previous.managedRoot === snapshot.managedRoot ? previous.jobs : [];
+  const cached = new Map(prior.filter((job) => job.status === "complete").map((job) => [job.jobId, job]));
+  const missing = index.filter(([id, revision]) => !revision || cached.get(id)?.updatedAt !== revision);
+  for (let offset = 0; offset < missing.length;) {
+    const ids = missing.slice(offset, offset + 256).map(([id]) => id);
+    const rows = await runRaycastJson<ImportJob[]>(["job-details-json", ...ids], undefined, signal);
+    if (!rows.length || rows.some((job, i) => job.jobId !== ids[i])) throw new Error("Could not load import history.");
+    for (const job of rows) cached.set(job.jobId, job);
+    // Large jobs may fill the byte budget before the end of this batch.
+    offset += rows.length;
+  }
+  return index.map(([id]) => cached.get(id)!);
+}
+
+export async function loadActivity(signal?: AbortSignal, previous?: JobsSnapshot): Promise<ActivitySnapshot> {
+  const activity = await runRaycastJson<ActivitySnapshot>(["activity-json", "--indexed"], undefined, signal);
+  activity.jobs.jobs = activity.jobs.jobs.concat(await loadDetails(activity.jobs, signal, previous));
+  return activity;
 }
 
 export function previewSource(type: "album" | "playlist", url: string, signal?: AbortSignal): Promise<SourcePreview> {
@@ -113,8 +133,10 @@ export function queuePlaylistUpdate(
   return runRaycastJson<ImportJob>(playlistUpdateQueueArgs(playlist, preview));
 }
 
-export function loadJobs(signal?: AbortSignal): Promise<JobsSnapshot> {
-  return runRaycastJson<JobsSnapshot>(["jobs-json"], undefined, signal);
+export async function loadJobs(signal?: AbortSignal): Promise<JobsSnapshot> {
+  const snapshot = await runRaycastJson<IndexedJobs>(["jobs-json", "--pending-only"], undefined, signal);
+  if (snapshot.history) snapshot.pendingNotifications = await loadDetails(snapshot, signal);
+  return snapshot;
 }
 
 export function acknowledgeJobNotification(jobId: string): Promise<ImportJob> {

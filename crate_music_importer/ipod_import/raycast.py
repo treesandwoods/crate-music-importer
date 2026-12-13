@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 
-from crate_music_importer.ipod_import.jobs import acknowledge_notification, cancel_incomplete, cancel_source_progress, enqueue, jobs_snapshot, public_job, retry_job, run_queue
+from crate_music_importer.ipod_import.jobs import JobStore, acknowledge_notification, cancel_incomplete, cancel_source_progress, enqueue, jobs_snapshot, public_job, retry_job, run_queue
 from crate_music_importer.ipod_import.music import MusicAutomationError
 
 
@@ -17,6 +17,34 @@ def _json(value: object) -> None:
 	print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _index_history(snapshot: dict, *, notifications: bool) -> None:
+	# Keep the legacy full snapshots for CLI consumers. The extension reuses
+	# unchanged completed jobs and only requests details for missing revisions.
+	rows = snapshot["pendingNotifications"] if notifications else snapshot["jobs"]
+	snapshot["history"] = [
+		[job["jobId"], job.get("updatedAt")] for job in rows
+		if notifications or job["status"] == "complete"
+	]
+	snapshot["jobs"] = [] if notifications else [job for job in rows if job["status"] != "complete"]
+	snapshot["pendingNotifications"] = []
+
+
+def _job_details(ids: list[str]) -> None:
+	# Stay below execFile's 10 MiB limit even for long, multilingual track lists.
+	store = JobStore()
+	rows: list[str] = []
+	size = 2
+	for job_id in ids:
+		row = json.dumps(public_job(store.load(job_id)), ensure_ascii=False, separators=(",", ":"))
+		size += len(row.encode("utf-8")) + 1
+		if size > 8 * 1024 * 1024:
+			if not rows:
+				raise RaycastInputError("A single import is too large to display in Review Activity.")
+			break
+		rows.append(row)
+	print("[" + ",".join(rows) + "]")
+
+
 def main(argv: list[str] | None = None) -> None:
 	values = list(argv if argv is not None else sys.argv[1:])
 	if not values:
@@ -26,7 +54,10 @@ def main(argv: list[str] | None = None) -> None:
 	try:
 		if action == "activity-json":
 			from crate_music_importer.ipod_import.activity import activity_snapshot
-			_json(activity_snapshot())
+			activity = activity_snapshot()
+			if values == ["--indexed"]:
+				_index_history(activity["jobs"], notifications=False)
+			_json(activity)
 			raise SystemExit(0)
 		if action == "queue-json":
 			if not values:
@@ -48,7 +79,13 @@ def main(argv: list[str] | None = None) -> None:
 			_json(public_job(job))
 			raise SystemExit(0)
 		if action == "jobs-json":
-			_json(jobs_snapshot())
+			snapshot = jobs_snapshot()
+			if values == ["--pending-only"]:
+				_index_history(snapshot, notifications=True)
+			_json(snapshot)
+			raise SystemExit(0)
+		if action == "job-details-json":
+			_job_details(values)
 			raise SystemExit(0)
 		if action == "cancel-job":
 			if not values:
